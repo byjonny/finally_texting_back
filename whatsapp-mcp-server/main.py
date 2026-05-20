@@ -1,3 +1,6 @@
+import json
+import os
+import dataclasses
 from typing import List, Dict, Any, Optional
 from mcp.server.fastmcp import FastMCP
 from whatsapp import (
@@ -15,18 +18,43 @@ from whatsapp import (
     download_media as whatsapp_download_media
 )
 
+_ALLOWLIST_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'allowlist.json')
+
+def _serialize(obj):
+    """Recursively convert dataclasses to dicts so FastMCP can JSON-serialize them."""
+    if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
+        return {k: _serialize(v) for k, v in dataclasses.asdict(obj).items()}
+    if isinstance(obj, list):
+        return [_serialize(i) for i in obj]
+    if isinstance(obj, dict):
+        return {k: _serialize(v) for k, v in obj.items()}
+    return obj
+
+def _tool_enabled(name: str) -> bool:
+    try:
+        with open(_ALLOWLIST_PATH) as f:
+            cfg = json.load(f)
+        return bool(cfg.get("tools", {}).get(name, False))
+    except (FileNotFoundError, json.JSONDecodeError):
+        return False
+
+def _blocked(name: str):
+    raise PermissionError(f"Tool '{name}' is disabled in allowlist.json → tools.")
+
 # Initialize FastMCP server
 mcp = FastMCP("whatsapp")
 
 @mcp.tool()
 def search_contacts(query: str) -> List[Dict[str, Any]]:
     """Search WhatsApp contacts by name or phone number.
-    
+
     Args:
         query: Search term to match against contact names or phone numbers
     """
+    if not _tool_enabled("search_contacts"):
+        return [_blocked("search_contacts")]
     contacts = whatsapp_search_contacts(query)
-    return contacts
+    return _serialize(contacts)
 
 @mcp.tool()
 def list_messages(
@@ -55,6 +83,8 @@ def list_messages(
         context_before: Number of messages to include before each match (default 1)
         context_after: Number of messages to include after each match (default 1)
     """
+    if not _tool_enabled("list_messages"):
+        return [_blocked("list_messages")]
     messages = whatsapp_list_messages(
         after=after,
         before=before,
@@ -67,7 +97,7 @@ def list_messages(
         context_before=context_before,
         context_after=context_after
     )
-    return messages
+    return _serialize(messages)
 
 @mcp.tool()
 def list_chats(
@@ -86,6 +116,8 @@ def list_chats(
         include_last_message: Whether to include the last message in each chat (default True)
         sort_by: Field to sort results by, either "last_active" or "name" (default "last_active")
     """
+    if not _tool_enabled("list_chats"):
+        return [_blocked("list_chats")]
     chats = whatsapp_list_chats(
         query=query,
         limit=limit,
@@ -93,7 +125,7 @@ def list_chats(
         include_last_message=include_last_message,
         sort_by=sort_by
     )
-    return chats
+    return _serialize(chats)
 
 @mcp.tool()
 def get_chat(chat_jid: str, include_last_message: bool = True) -> Dict[str, Any]:
@@ -103,8 +135,10 @@ def get_chat(chat_jid: str, include_last_message: bool = True) -> Dict[str, Any]
         chat_jid: The JID of the chat to retrieve
         include_last_message: Whether to include the last message (default True)
     """
+    if not _tool_enabled("get_chat"):
+        return _blocked("get_chat")
     chat = whatsapp_get_chat(chat_jid, include_last_message)
-    return chat
+    return _serialize(chat)
 
 @mcp.tool()
 def get_direct_chat_by_contact(sender_phone_number: str) -> Dict[str, Any]:
@@ -113,8 +147,10 @@ def get_direct_chat_by_contact(sender_phone_number: str) -> Dict[str, Any]:
     Args:
         sender_phone_number: The phone number to search for
     """
+    if not _tool_enabled("get_direct_chat_by_contact"):
+        return _blocked("get_direct_chat_by_contact")
     chat = whatsapp_get_direct_chat_by_contact(sender_phone_number)
-    return chat
+    return _serialize(chat)
 
 @mcp.tool()
 def get_contact_chats(jid: str, limit: int = 20, page: int = 0) -> List[Dict[str, Any]]:
@@ -125,8 +161,10 @@ def get_contact_chats(jid: str, limit: int = 20, page: int = 0) -> List[Dict[str
         limit: Maximum number of chats to return (default 20)
         page: Page number for pagination (default 0)
     """
+    if not _tool_enabled("get_contact_chats"):
+        return [_blocked("get_contact_chats")]
     chats = whatsapp_get_contact_chats(jid, limit, page)
-    return chats
+    return _serialize(chats)
 
 @mcp.tool()
 def get_last_interaction(jid: str) -> str:
@@ -135,6 +173,8 @@ def get_last_interaction(jid: str) -> str:
     Args:
         jid: The JID of the contact to search for
     """
+    if not _tool_enabled("get_last_interaction"):
+        return "Tool 'get_last_interaction' is disabled in allowlist.json → tools."
     message = whatsapp_get_last_interaction(jid)
     return message
 
@@ -151,8 +191,10 @@ def get_message_context(
         before: Number of messages to include before the target message (default 5)
         after: Number of messages to include after the target message (default 5)
     """
+    if not _tool_enabled("get_message_context"):
+        return _blocked("get_message_context")
     context = whatsapp_get_message_context(message_id, before, after)
-    return context
+    return _serialize(context)
 
 @mcp.tool()
 def send_message(
@@ -169,19 +211,14 @@ def send_message(
     Returns:
         A dictionary containing success status and a status message
     """
-    # Validate input
+    if not _tool_enabled("send_message"):
+        _blocked("send_message")
     if not recipient:
-        return {
-            "success": False,
-            "message": "Recipient must be provided"
-        }
-    
-    # Call the whatsapp_send_message function with the unified recipient parameter
+        raise ValueError("Recipient must be provided")
     success, status_message = whatsapp_send_message(recipient, message)
-    return {
-        "success": success,
-        "message": status_message
-    }
+    if not success:
+        raise RuntimeError(status_message)
+    return {"success": True, "message": status_message}
 
 @mcp.tool()
 def send_file(recipient: str, media_path: str) -> Dict[str, Any]:
@@ -196,12 +233,12 @@ def send_file(recipient: str, media_path: str) -> Dict[str, Any]:
         A dictionary containing success status and a status message
     """
     
-    # Call the whatsapp_send_file function
+    if not _tool_enabled("send_file"):
+        _blocked("send_file")
     success, status_message = whatsapp_send_file(recipient, media_path)
-    return {
-        "success": success,
-        "message": status_message
-    }
+    if not success:
+        raise RuntimeError(status_message)
+    return {"success": True, "message": status_message}
 
 @mcp.tool()
 def send_audio_message(recipient: str, media_path: str) -> Dict[str, Any]:
@@ -215,11 +252,12 @@ def send_audio_message(recipient: str, media_path: str) -> Dict[str, Any]:
     Returns:
         A dictionary containing success status and a status message
     """
+    if not _tool_enabled("send_audio_message"):
+        _blocked("send_audio_message")
     success, status_message = whatsapp_audio_voice_message(recipient, media_path)
-    return {
-        "success": success,
-        "message": status_message
-    }
+    if not success:
+        raise RuntimeError(status_message)
+    return {"success": True, "message": status_message}
 
 @mcp.tool()
 def download_media(message_id: str, chat_jid: str) -> Dict[str, Any]:
@@ -232,6 +270,8 @@ def download_media(message_id: str, chat_jid: str) -> Dict[str, Any]:
     Returns:
         A dictionary containing success status, a status message, and the file path if successful
     """
+    if not _tool_enabled("download_media"):
+        return _blocked("download_media")
     file_path = whatsapp_download_media(message_id, chat_jid)
     
     if file_path:

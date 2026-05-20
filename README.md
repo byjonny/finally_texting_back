@@ -124,6 +124,62 @@ This application consists of two main components:
 
 Once connected, you can interact with your WhatsApp contacts through Claude, leveraging Claude's AI capabilities in your WhatsApp conversations.
 
+### Local Drafting API
+
+This fork also includes a local drafting layer inside the web agent server. It watches the readable chats in `allowlist.json`, decides whether you likely need to reply, stores draft replies in `drafts.json`, and notifies the web UI over the existing websocket when a new draft is created. It never sends automatically: a draft is only sent after you explicitly approve it through the API.
+
+Start it with the full local stack:
+
+```bash
+./start.sh
+```
+
+Or run only the combined web and drafting server:
+
+```bash
+cd llm_agent
+uv run web.py
+```
+
+The web UI and drafting API both listen on `http://127.0.0.1:3000`.
+
+Useful endpoints:
+
+```bash
+# health/config
+curl -s http://127.0.0.1:3000/health | python3 -m json.tool
+
+# trigger an immediate scan instead of waiting for the poll interval
+curl -s -X POST http://127.0.0.1:3000/scan | python3 -m json.tool
+
+# list pending drafts
+curl -s http://127.0.0.1:3000/drafts | python3 -m json.tool
+
+# inspect one draft
+curl -s http://127.0.0.1:3000/drafts/DRAFT_ID | python3 -m json.tool
+
+# update draft text
+curl -s -X PATCH http://127.0.0.1:3000/drafts/DRAFT_ID \
+  -H "Content-Type: application/json" \
+  -d '{"draft_text":"Updated reply text"}' | python3 -m json.tool
+
+# reject a draft
+curl -s -X POST http://127.0.0.1:3000/drafts/DRAFT_ID/reject \
+  -H "Content-Type: application/json" \
+  -d '{"reason":"Not needed"}' | python3 -m json.tool
+
+# approve and send a draft
+curl -s -X POST http://127.0.0.1:3000/drafts/DRAFT_ID/approve | python3 -m json.tool
+```
+
+Configuration lives in `llm_agent/.env`:
+
+```bash
+DRAFT_POLL_SECONDS=120
+DRAFT_MESSAGES_PER_CHAT=20
+DRAFT_STORE_PATH=../drafts.json
+```
+
 ### MCP Tools
 
 Claude can access the following tools to interact with WhatsApp:

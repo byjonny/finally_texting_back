@@ -7,8 +7,27 @@ import requests
 import json
 import audio
 
-MESSAGES_DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'whatsapp-bridge', 'store', 'messages.db')
-WHATSAPP_API_BASE_URL = "http://localhost:8080/api"
+MESSAGES_DB_PATH   = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'whatsapp-bridge', 'store', 'messages.db')
+WHATSAPP_API_BASE_URL = "http://127.0.0.1:8081/api"
+_ALLOWLIST_PATH    = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'allowlist.json')
+
+
+def _load_allowlist() -> dict:
+    try:
+        with open(_ALLOWLIST_PATH) as f:
+            return json.load(f)
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {"tools": {}, "contacts": {}}
+
+
+def _is_readable(jid: str) -> bool:
+    contacts = _load_allowlist().get("contacts", {})
+    return bool(contacts.get(jid, {}).get("read", False))
+
+
+def _readable_jids() -> list:
+    contacts = _load_allowlist().get("contacts", {})
+    return [jid for jid, perms in contacts.items() if perms.get("read", False)]
 
 @dataclass
 class Message:
@@ -168,9 +187,19 @@ def list_messages(
             params.append(sender_phone_number)
             
         if chat_jid:
+            if not _is_readable(chat_jid):
+                return []
             where_clauses.append("messages.chat_jid = ?")
             params.append(chat_jid)
-            
+        else:
+            allowed = _readable_jids()
+            if allowed:
+                placeholders = ",".join("?" * len(allowed))
+                where_clauses.append(f"messages.chat_jid IN ({placeholders})")
+                params.extend(allowed)
+            else:
+                return []
+
         if query:
             where_clauses.append("LOWER(messages.content) LIKE LOWER(?)")
             params.append(f"%{query}%")
@@ -232,7 +261,7 @@ def get_message_context(
     try:
         conn = sqlite3.connect(MESSAGES_DB_PATH)
         cursor = conn.cursor()
-        
+
         # Get the target message first
         cursor.execute("""
             SELECT messages.timestamp, messages.sender, chats.name, messages.content, messages.is_from_me, chats.jid, messages.id, messages.chat_jid, messages.media_type
@@ -241,10 +270,13 @@ def get_message_context(
             WHERE messages.id = ?
         """, (message_id,))
         msg_data = cursor.fetchone()
-        
+
         if not msg_data:
             raise ValueError(f"Message with ID {message_id} not found")
-            
+
+        if not _is_readable(msg_data[5]):  # msg_data[5] is chat_jid
+            raise ValueError(f"Access to that chat is not allowed")
+
         target_message = Message(
             timestamp=datetime.fromisoformat(msg_data[0]),
             sender=msg_data[1],
@@ -349,10 +381,18 @@ def list_chats(
         where_clauses = []
         params = []
         
+        allowed = _readable_jids()
+        if allowed:
+            placeholders = ",".join("?" * len(allowed))
+            where_clauses.append(f"chats.jid IN ({placeholders})")
+            params.extend(allowed)
+        else:
+            return []
+
         if query:
             where_clauses.append("(LOWER(chats.name) LIKE LOWER(?) OR chats.jid LIKE ?)")
             params.extend([f"%{query}%", f"%{query}%"])
-            
+
         if where_clauses:
             query_parts.append("WHERE " + " AND ".join(where_clauses))
             
@@ -395,21 +435,25 @@ def search_contacts(query: str) -> List[Contact]:
     try:
         conn = sqlite3.connect(MESSAGES_DB_PATH)
         cursor = conn.cursor()
-        
-        # Split query into characters to support partial matching
-        search_pattern = '%' +query + '%'
-        
-        cursor.execute("""
-            SELECT DISTINCT 
+
+        search_pattern = '%' + query + '%'
+        allowed = _readable_jids()
+        if not allowed:
+            return []
+
+        placeholders = ",".join("?" * len(allowed))
+        cursor.execute(f"""
+            SELECT DISTINCT
                 jid,
                 name
             FROM chats
-            WHERE 
+            WHERE
                 (LOWER(name) LIKE LOWER(?) OR LOWER(jid) LIKE LOWER(?))
                 AND jid NOT LIKE '%@g.us'
+                AND jid IN ({placeholders})
             ORDER BY name, jid
             LIMIT 50
-        """, (search_pattern, search_pattern))
+        """, (search_pattern, search_pattern, *allowed))
         
         contacts = cursor.fetchall()
         
@@ -485,12 +529,14 @@ def get_contact_chats(jid: str, limit: int = 20, page: int = 0) -> List[Chat]:
 
 def get_last_interaction(jid: str) -> str:
     """Get most recent message involving the contact."""
+    if not _is_readable(jid):
+        return "Access to that contact is not allowed"
     try:
         conn = sqlite3.connect(MESSAGES_DB_PATH)
         cursor = conn.cursor()
-        
+
         cursor.execute("""
-            SELECT 
+            SELECT
                 m.timestamp,
                 m.sender,
                 c.name,
@@ -534,6 +580,8 @@ def get_last_interaction(jid: str) -> str:
 
 def get_chat(chat_jid: str, include_last_message: bool = True) -> Optional[Chat]:
     """Get chat metadata by JID."""
+    if not _is_readable(chat_jid):
+        return None
     try:
         conn = sqlite3.connect(MESSAGES_DB_PATH)
         cursor = conn.cursor()

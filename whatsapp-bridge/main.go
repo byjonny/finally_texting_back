@@ -46,6 +46,30 @@ type MessageStore struct {
 	db *sql.DB
 }
 
+type AllowlistConfig struct {
+	Contacts map[string]struct {
+		Read bool `json:"read"`
+	} `json:"contacts"`
+}
+
+func loadReadableJIDs() map[string]bool {
+	allowed := map[string]bool{}
+	raw, err := os.ReadFile("../allowlist.json")
+	if err != nil {
+		return allowed
+	}
+	var cfg AllowlistConfig
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		return allowed
+	}
+	for jid, perms := range cfg.Contacts {
+		if perms.Read {
+			allowed[jid] = true
+		}
+	}
+	return allowed
+}
+
 // Initialize message store
 func NewMessageStore() (*MessageStore, error) {
 	// Create directory for database if it doesn't exist
@@ -84,6 +108,40 @@ func NewMessageStore() (*MessageStore, error) {
 			PRIMARY KEY (id, chat_jid),
 			FOREIGN KEY (chat_jid) REFERENCES chats(jid)
 		);
+
+		CREATE TABLE IF NOT EXISTS live_events (
+			id TEXT,
+			chat_jid TEXT,
+			raw_chat_jid TEXT,
+			sender TEXT,
+			raw_sender TEXT,
+			sender_alt TEXT,
+			recipient_alt TEXT,
+			content TEXT,
+			timestamp TIMESTAMP,
+			is_from_me BOOLEAN,
+			media_type TEXT,
+			filename TEXT,
+			url TEXT,
+			media_key BLOB,
+			file_sha256 BLOB,
+			file_enc_sha256 BLOB,
+			file_length INTEGER,
+			created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+			PRIMARY KEY (id, chat_jid)
+		);
+
+		CREATE TABLE IF NOT EXISTS chat_aliases (
+			alias TEXT PRIMARY KEY,
+			chat_jid TEXT NOT NULL,
+			source TEXT,
+			updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+		);
+
+		CREATE INDEX IF NOT EXISTS idx_messages_chat_time ON messages(chat_jid, timestamp);
+		CREATE INDEX IF NOT EXISTS idx_messages_sender_time ON messages(sender, timestamp);
+		CREATE INDEX IF NOT EXISTS idx_live_events_chat_time ON live_events(chat_jid, timestamp);
+		CREATE INDEX IF NOT EXISTS idx_live_events_raw_chat_time ON live_events(raw_chat_jid, timestamp);
 	`)
 	if err != nil {
 		db.Close()
@@ -120,6 +178,36 @@ func (store *MessageStore) StoreMessage(id, chatJID, sender, content string, tim
 		(id, chat_jid, sender, content, timestamp, is_from_me, media_type, filename, url, media_key, file_sha256, file_enc_sha256, file_length) 
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		id, chatJID, sender, content, timestamp, isFromMe, mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength,
+	)
+	return err
+}
+
+func (store *MessageStore) StoreChatAlias(alias, chatJID, source string) error {
+	if alias == "" || chatJID == "" || alias == chatJID {
+		return nil
+	}
+	_, err := store.db.Exec(
+		`INSERT OR REPLACE INTO chat_aliases (alias, chat_jid, source, updated_at)
+		VALUES (?, ?, ?, ?)`,
+		alias, chatJID, source, time.Now(),
+	)
+	return err
+}
+
+func (store *MessageStore) StoreLiveEvent(id, chatJID, rawChatJID, sender, rawSender, senderAlt, recipientAlt, content string, timestamp time.Time, isFromMe bool,
+	mediaType, filename, url string, mediaKey, fileSHA256, fileEncSHA256 []byte, fileLength uint64) error {
+	if content == "" && mediaType == "" {
+		return nil
+	}
+	if id == "" {
+		id = fmt.Sprintf("live-%s-%d", rawChatJID, timestamp.UnixNano())
+	}
+
+	_, err := store.db.Exec(
+		`INSERT OR REPLACE INTO live_events
+		(id, chat_jid, raw_chat_jid, sender, raw_sender, sender_alt, recipient_alt, content, timestamp, is_from_me, media_type, filename, url, media_key, file_sha256, file_enc_sha256, file_length)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		id, chatJID, rawChatJID, sender, rawSender, senderAlt, recipientAlt, content, timestamp, isFromMe, mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength,
 	)
 	return err
 }
@@ -172,11 +260,76 @@ func (store *MessageStore) GetChats() (map[string]time.Time, error) {
 	return chats, nil
 }
 
+func (store *MessageStore) GetLatestMessageInfos(chatJIDs []string) ([]types.MessageInfo, error) {
+	if len(chatJIDs) == 0 {
+		return nil, nil
+	}
+	placeholders := strings.TrimRight(strings.Repeat("?,", len(chatJIDs)), ",")
+	args := make([]interface{}, 0, len(chatJIDs))
+	for _, jid := range chatJIDs {
+		args = append(args, jid)
+	}
+
+	rows, err := store.db.Query(fmt.Sprintf(`
+		SELECT m.id, m.chat_jid, m.sender, m.timestamp, m.is_from_me
+		FROM messages m
+		JOIN (
+			SELECT chat_jid, MAX(timestamp) AS max_timestamp
+			FROM messages
+			WHERE chat_jid IN (%s)
+			GROUP BY chat_jid
+		) latest ON latest.chat_jid = m.chat_jid AND latest.max_timestamp = m.timestamp
+		WHERE m.id != ''
+		ORDER BY m.timestamp DESC
+	`, placeholders), args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var infos []types.MessageInfo
+	for rows.Next() {
+		var id, chatJID, sender string
+		var timestamp time.Time
+		var isFromMe bool
+		if err := rows.Scan(&id, &chatJID, &sender, &timestamp, &isFromMe); err != nil {
+			return nil, err
+		}
+
+		chat, err := types.ParseJID(chatJID)
+		if err != nil {
+			continue
+		}
+		senderJID := chat
+		if sender != "" {
+			if parsedSender, err := types.ParseJID(sender); err == nil {
+				senderJID = parsedSender
+			} else if !strings.Contains(sender, "@") {
+				senderJID = types.JID{User: sender, Server: "s.whatsapp.net"}
+			}
+		}
+
+		infos = append(infos, types.MessageInfo{
+			MessageSource: types.MessageSource{
+				Chat:     chat,
+				Sender:   senderJID,
+				IsFromMe: isFromMe,
+				IsGroup:  chat.Server == "g.us",
+			},
+			ID:        types.MessageID(id),
+			Timestamp: timestamp,
+		})
+	}
+
+	return infos, rows.Err()
+}
+
 // Extract text content from a message
 func extractTextContent(msg *waProto.Message) string {
 	if msg == nil {
 		return ""
 	}
+	msg = unwrapMessage(msg)
 
 	// Try to get text content
 	if text := msg.GetConversation(); text != "" {
@@ -184,9 +337,85 @@ func extractTextContent(msg *waProto.Message) string {
 	} else if extendedText := msg.GetExtendedTextMessage(); extendedText != nil {
 		return extendedText.GetText()
 	}
+	if image := msg.GetImageMessage(); image != nil {
+		return image.GetCaption()
+	}
+	if video := msg.GetVideoMessage(); video != nil {
+		return video.GetCaption()
+	}
+	if doc := msg.GetDocumentMessage(); doc != nil {
+		return doc.GetCaption()
+	}
 
 	// For now, we're ignoring non-text messages
 	return ""
+}
+
+// unwrapMessage follows wrapper message types and returns the actual payload.
+func unwrapMessage(msg *waProto.Message) *waProto.Message {
+	if msg == nil {
+		return nil
+	}
+
+	current := msg
+	for i := 0; i < 8; i++ {
+		switch {
+		case current.GetEphemeralMessage() != nil && current.GetEphemeralMessage().GetMessage() != nil:
+			current = current.GetEphemeralMessage().GetMessage()
+		case current.GetViewOnceMessage() != nil && current.GetViewOnceMessage().GetMessage() != nil:
+			current = current.GetViewOnceMessage().GetMessage()
+		case current.GetViewOnceMessageV2() != nil && current.GetViewOnceMessageV2().GetMessage() != nil:
+			current = current.GetViewOnceMessageV2().GetMessage()
+		case current.GetViewOnceMessageV2Extension() != nil && current.GetViewOnceMessageV2Extension().GetMessage() != nil:
+			current = current.GetViewOnceMessageV2Extension().GetMessage()
+		case current.GetDocumentWithCaptionMessage() != nil && current.GetDocumentWithCaptionMessage().GetMessage() != nil:
+			current = current.GetDocumentWithCaptionMessage().GetMessage()
+		default:
+			return current
+		}
+	}
+	return current
+}
+
+func jidString(jid types.JID) string {
+	if jid.IsEmpty() {
+		return ""
+	}
+	return jid.String()
+}
+
+func canonicalChatJID(info types.MessageInfo) string {
+	chatJID := jidString(info.Chat)
+	if info.IsGroup || info.Chat.Server != types.HiddenUserServer {
+		return chatJID
+	}
+	if !info.SenderAlt.IsEmpty() && info.SenderAlt.Server == types.DefaultUserServer {
+		return info.SenderAlt.String()
+	}
+	if !info.RecipientAlt.IsEmpty() && info.RecipientAlt.Server == types.DefaultUserServer {
+		return info.RecipientAlt.String()
+	}
+	return chatJID
+}
+
+func canonicalSenderJID(info types.MessageInfo) string {
+	if !info.SenderAlt.IsEmpty() && info.SenderAlt.Server == types.DefaultUserServer {
+		return info.SenderAlt.String()
+	}
+	return jidString(info.Sender)
+}
+
+func storeMessageAliases(messageStore *MessageStore, chatJID string, info types.MessageInfo, logger waLog.Logger) {
+	aliases := map[string]string{
+		jidString(info.Chat):         "live_chat",
+		jidString(info.SenderAlt):    "sender_alt",
+		jidString(info.RecipientAlt): "recipient_alt",
+	}
+	for alias, source := range aliases {
+		if err := messageStore.StoreChatAlias(alias, chatJID, source); err != nil {
+			logger.Warnf("Failed to store chat alias %s -> %s: %v", alias, chatJID, err)
+		}
+	}
 }
 
 // SendMessageResponse represents the response for the send message API
@@ -203,7 +432,7 @@ type SendMessageRequest struct {
 }
 
 // Function to send a WhatsApp message
-func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message string, mediaPath string) (bool, string) {
+func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, recipient string, message string, mediaPath string, logger waLog.Logger) (bool, string) {
 	if !client.IsConnected() {
 		return false, "Not connected to WhatsApp"
 	}
@@ -362,10 +591,42 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 	}
 
 	// Send message
-	_, err = client.SendMessage(context.Background(), recipientJID, msg)
+	resp, err := client.SendMessage(context.Background(), recipientJID, msg)
 
 	if err != nil {
 		return false, fmt.Sprintf("Error sending message: %v", err)
+	}
+
+	chatJID := recipientJID.String()
+	timestamp := resp.Timestamp
+	if timestamp.IsZero() {
+		timestamp = time.Now()
+	}
+	sender := ""
+	if client.Store.ID != nil {
+		sender = client.Store.ID.User
+	}
+	name := GetChatName(client, messageStore, recipientJID, chatJID, nil, sender, logger)
+	if err := messageStore.StoreChat(chatJID, name, timestamp); err != nil {
+		logger.Warnf("Failed to store sent chat: %v", err)
+	}
+	mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength := extractMediaInfo(msg)
+	if err := messageStore.StoreMessage(
+		string(resp.ID),
+		chatJID,
+		sender,
+		message,
+		timestamp,
+		true,
+		mediaType,
+		filename,
+		url,
+		mediaKey,
+		fileSHA256,
+		fileEncSHA256,
+		fileLength,
+	); err != nil {
+		logger.Warnf("Failed to store sent message: %v", err)
 	}
 
 	return true, fmt.Sprintf("Message sent to %s", recipient)
@@ -376,6 +637,7 @@ func extractMediaInfo(msg *waProto.Message) (mediaType string, filename string, 
 	if msg == nil {
 		return "", "", "", nil, nil, nil, 0
 	}
+	msg = unwrapMessage(msg)
 
 	// Check for image message
 	if img := msg.GetImageMessage(); img != nil {
@@ -411,11 +673,27 @@ func extractMediaInfo(msg *waProto.Message) (mediaType string, filename string, 
 // Handle regular incoming messages with media support
 func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *events.Message, logger waLog.Logger) {
 	// Save message to database
-	chatJID := msg.Info.Chat.String()
-	sender := msg.Info.Sender.User
+	rawChatJID := msg.Info.Chat.String()
+	chatJID := canonicalChatJID(msg.Info)
+	rawSender := msg.Info.Sender.String()
+	sender := canonicalSenderJID(msg.Info)
+	senderAlt := jidString(msg.Info.SenderAlt)
+	recipientAlt := jidString(msg.Info.RecipientAlt)
+	if sender == "" {
+		sender = rawSender
+	}
+	if chatJID == "" {
+		chatJID = rawChatJID
+	}
+	storeMessageAliases(messageStore, chatJID, msg.Info, logger)
+
+	chatForName := msg.Info.Chat
+	if parsed, err := types.ParseJID(chatJID); err == nil {
+		chatForName = parsed
+	}
 
 	// Get appropriate chat name (pass nil for conversation since we don't have one for regular messages)
-	name := GetChatName(client, messageStore, msg.Info.Chat, chatJID, nil, sender, logger)
+	name := GetChatName(client, messageStore, chatForName, chatJID, nil, sender, logger)
 
 	// Update chat in database with the message timestamp (keeps last message time updated)
 	err := messageStore.StoreChat(chatJID, name, msg.Info.Timestamp)
@@ -432,6 +710,28 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 	// Skip if there's no content and no media
 	if content == "" && mediaType == "" {
 		return
+	}
+
+	if err := messageStore.StoreLiveEvent(
+		msg.Info.ID,
+		chatJID,
+		rawChatJID,
+		sender,
+		rawSender,
+		senderAlt,
+		recipientAlt,
+		content,
+		msg.Info.Timestamp,
+		msg.Info.IsFromMe,
+		mediaType,
+		filename,
+		url,
+		mediaKey,
+		fileSHA256,
+		fileEncSHA256,
+		fileLength,
+	); err != nil {
+		logger.Warnf("Failed to store live event: %v", err)
 	}
 
 	// Store message in database
@@ -590,17 +890,23 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 		return false, "", "", "", fmt.Errorf("failed to create chat directory: %v", err)
 	}
 
-	// Generate a local path for the file
+	// Generate a local path for the file and validate it stays within chatDir
 	localPath = fmt.Sprintf("%s/%s", chatDir, filename)
 
-	// Get absolute path
-	absPath, err := filepath.Abs(localPath)
+	absChatDir, err := filepath.Abs(chatDir)
+	if err != nil {
+		return false, "", "", "", fmt.Errorf("failed to get absolute chat dir: %v", err)
+	}
+	absPath, err := filepath.Abs(filepath.Clean(localPath))
 	if err != nil {
 		return false, "", "", "", fmt.Errorf("failed to get absolute path: %v", err)
 	}
+	if !strings.HasPrefix(absPath, absChatDir+string(os.PathSeparator)) {
+		return false, "", "", "", fmt.Errorf("invalid filename: path traversal detected")
+	}
 
 	// Check if file already exists
-	if _, err := os.Stat(localPath); err == nil {
+	if _, err := os.Stat(absPath); err == nil {
 		// File exists, return it
 		return true, mediaType, filename, absPath, nil
 	}
@@ -641,13 +947,13 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 	}
 
 	// Download the media using whatsmeow client
-	mediaData, err := client.Download(downloader)
+	mediaData, err := client.Download(context.Background(), downloader)
 	if err != nil {
 		return false, "", "", "", fmt.Errorf("failed to download media: %v", err)
 	}
 
 	// Save the downloaded media to file
-	if err := os.WriteFile(localPath, mediaData, 0644); err != nil {
+	if err := os.WriteFile(absPath, mediaData, 0644); err != nil {
 		return false, "", "", "", fmt.Errorf("failed to save media file: %v", err)
 	}
 
@@ -676,7 +982,7 @@ func extractDirectPathFromURL(url string) string {
 }
 
 // Start a REST API server to expose the WhatsApp client functionality
-func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port int) {
+func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port int, logger waLog.Logger) {
 	// Handler for sending messages
 	http.HandleFunc("/api/send", func(w http.ResponseWriter, r *http.Request) {
 		// Only allow POST requests
@@ -703,10 +1009,23 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 			return
 		}
 
+		if req.MediaPath != "" {
+			allowedBaseDir, err := filepath.Abs("store")
+			if err != nil {
+				http.Error(w, "Internal server error", http.StatusInternalServerError)
+				return
+			}
+			absMediaPath, err := filepath.Abs(filepath.Clean(req.MediaPath))
+			if err != nil || !strings.HasPrefix(absMediaPath, allowedBaseDir+string(os.PathSeparator)) {
+				http.Error(w, "Invalid media path", http.StatusBadRequest)
+				return
+			}
+		}
+
 		fmt.Println("Received request to send message", req.Message, req.MediaPath)
 
 		// Send the message
-		success, message := sendWhatsAppMessage(client, req.Recipient, req.Message, req.MediaPath)
+		success, message := sendWhatsAppMessage(client, messageStore, req.Recipient, req.Message, req.MediaPath, logger)
 		fmt.Println("Message sent", success, message)
 		// Set response headers
 		w.Header().Set("Content-Type", "application/json")
@@ -717,6 +1036,33 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 		}
 
 		// Send response
+		json.NewEncoder(w).Encode(SendMessageResponse{
+			Success: success,
+			Message: message,
+		})
+	})
+
+	// Handler for requesting a WhatsApp history refresh
+	http.HandleFunc("/api/refresh", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		if client == nil || !client.IsConnected() || client.Store.ID == nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			json.NewEncoder(w).Encode(SendMessageResponse{
+				Success: false,
+				Message: "WhatsApp client is not connected",
+			})
+			return
+		}
+
+		success, message := requestHistorySync(client, messageStore)
+		if !success {
+			w.WriteHeader(http.StatusInternalServerError)
+		}
 		json.NewEncoder(w).Encode(SendMessageResponse{
 			Success: success,
 			Message: message,
@@ -775,7 +1121,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 	})
 
 	// Start the server
-	serverAddr := fmt.Sprintf(":%d", port)
+	serverAddr := fmt.Sprintf("127.0.0.1:%d", port)
 	fmt.Printf("Starting REST API server on %s...\n", serverAddr)
 
 	// Run server in a goroutine so it doesn't block
@@ -800,14 +1146,14 @@ func main() {
 		return
 	}
 
-	container, err := sqlstore.New("sqlite3", "file:store/whatsapp.db?_foreign_keys=on", dbLog)
+	container, err := sqlstore.New(context.Background(), "sqlite3", "file:store/whatsapp.db?_foreign_keys=on", dbLog)
 	if err != nil {
 		logger.Errorf("Failed to connect to database: %v", err)
 		return
 	}
 
 	// Get device store - This contains session information
-	deviceStore, err := container.GetFirstDevice()
+	deviceStore, err := container.GetFirstDevice(context.Background())
 	if err != nil {
 		if err == sql.ErrNoRows {
 			// No device exists, create one
@@ -838,18 +1184,37 @@ func main() {
 	client.AddEventHandler(func(evt interface{}) {
 		switch v := evt.(type) {
 		case *events.Message:
-			// Process regular messages
 			handleMessage(client, messageStore, v, logger)
 
 		case *events.HistorySync:
-			// Process history sync events
 			handleHistorySync(client, messageStore, v, logger)
 
 		case *events.Connected:
 			logger.Infof("Connected to WhatsApp")
 
+		case *events.Disconnected:
+			logger.Warnf("Disconnected from WhatsApp — reconnecting in 5s...")
+			go func() {
+				time.Sleep(5 * time.Second)
+				if err := client.Connect(); err != nil {
+					logger.Errorf("Reconnect failed: %v", err)
+				}
+			}()
+
+		case *events.StreamReplaced:
+			logger.Warnf("Stream replaced (another session opened) — reconnecting in 5s...")
+			go func() {
+				time.Sleep(5 * time.Second)
+				if err := client.Connect(); err != nil {
+					logger.Errorf("Reconnect failed: %v", err)
+				}
+			}()
+
 		case *events.LoggedOut:
-			logger.Warnf("Device logged out, please scan QR code to log in again")
+			logger.Warnf("Device logged out — restart the bridge to scan QR again")
+
+		default:
+			_ = v
 		}
 	})
 
@@ -906,7 +1271,8 @@ func main() {
 	fmt.Println("\n✓ Connected to WhatsApp! Type 'help' for commands.")
 
 	// Start REST API server
-	startRESTServer(client, messageStore, 8080)
+	startRESTServer(client, messageStore, 8080, logger)
+	startLiveBackfillSync(client, messageStore, logger)
 
 	// Create a channel to keep the main goroutine alive
 	exitChan := make(chan os.Signal, 1)
@@ -973,7 +1339,7 @@ func GetChatName(client *whatsmeow.Client, messageStore *MessageStore, jid types
 
 		// If we didn't get a name, try group info
 		if name == "" {
-			groupInfo, err := client.GetGroupInfo(jid)
+			groupInfo, err := client.GetGroupInfo(context.Background(), jid)
 			if err == nil && groupInfo.Name != "" {
 				name = groupInfo.Name
 			} else {
@@ -988,7 +1354,7 @@ func GetChatName(client *whatsmeow.Client, messageStore *MessageStore, jid types
 		logger.Infof("Getting name for contact: %s", chatJID)
 
 		// Just use contact info (full name)
-		contact, err := client.Store.Contacts.GetContact(jid)
+		contact, err := client.Store.Contacts.GetContact(context.Background(), jid)
 		if err == nil && contact.FullName != "" {
 			name = contact.FullName
 		} else if sender != "" {
@@ -1148,39 +1514,80 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 }
 
 // Request history sync from the server
-func requestHistorySync(client *whatsmeow.Client) {
+func requestHistorySync(client *whatsmeow.Client, messageStore *MessageStore) (bool, string) {
+	defer func() {
+		if r := recover(); r != nil {
+			fmt.Printf("History sync request panicked: %v\n", r)
+		}
+	}()
+
 	if client == nil {
-		fmt.Println("Client is not initialized. Cannot request history sync.")
-		return
+		return false, "Client is not initialized. Cannot request history sync."
 	}
 
 	if !client.IsConnected() {
-		fmt.Println("Client is not connected. Please ensure you are connected to WhatsApp first.")
-		return
+		return false, "Client is not connected. Please ensure you are connected to WhatsApp first."
 	}
 
 	if client.Store.ID == nil {
-		fmt.Println("Client is not logged in. Please scan the QR code first.")
-		return
+		return false, "Client is not logged in. Please scan the QR code first."
 	}
 
-	// Build and send a history sync request
-	historyMsg := client.BuildHistorySyncRequest(nil, 100)
-	if historyMsg == nil {
-		fmt.Println("Failed to build history sync request.")
-		return
+	allowed := loadReadableJIDs()
+	if len(allowed) == 0 {
+		return false, "No readable chats found in allowlist.json"
+	}
+	allowedJIDs := make([]string, 0, len(allowed))
+	for jid := range allowed {
+		allowedJIDs = append(allowedJIDs, jid)
 	}
 
-	_, err := client.SendMessage(context.Background(), types.JID{
-		Server: "s.whatsapp.net",
-		User:   "status",
-	}, historyMsg)
-
+	infos, err := messageStore.GetLatestMessageInfos(allowedJIDs)
 	if err != nil {
-		fmt.Printf("Failed to request history sync: %v\n", err)
-	} else {
-		fmt.Println("History sync requested. Waiting for server response...")
+		return false, fmt.Sprintf("Failed to load message anchors: %v", err)
 	}
+	if len(infos) == 0 {
+		return false, "No local messages available to anchor an on-demand history sync"
+	}
+
+	requested := 0
+	for _, info := range infos {
+		info := info
+		historyMsg := client.BuildHistorySyncRequest(&info, 50)
+		if historyMsg == nil {
+			continue
+		}
+		if _, err := client.SendPeerMessage(context.Background(), historyMsg); err != nil {
+			fmt.Printf("Failed to request history sync for %s: %v\n", info.Chat.String(), err)
+			continue
+		}
+		requested++
+	}
+
+	if requested == 0 {
+		return false, "No history sync requests could be sent"
+	}
+
+	message := fmt.Sprintf("History sync requested for %d chats. Waiting for server response...", requested)
+	fmt.Println(message)
+	return true, message
+}
+
+// startLiveBackfillSync periodically requests compact history sync windows to
+// fill gaps when some live events are missed in transit.
+func startLiveBackfillSync(client *whatsmeow.Client, messageStore *MessageStore, logger waLog.Logger) {
+	go func() {
+		time.Sleep(10 * time.Second)
+		for {
+			ok, msg := requestHistorySync(client, messageStore)
+			if ok {
+				logger.Infof("Periodic live backfill: %s", msg)
+			} else {
+				logger.Debugf("Periodic live backfill skipped: %s", msg)
+			}
+			time.Sleep(90 * time.Second)
+		}
+	}()
 }
 
 // analyzeOggOpus tries to extract duration and generate a simple waveform from an Ogg Opus file
