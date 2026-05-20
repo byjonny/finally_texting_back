@@ -1,239 +1,170 @@
-# WhatsApp MCP Server
+# finally_texting_back
 
-This is a Model Context Protocol (MCP) server for WhatsApp.
+Local WhatsApp tooling for reading conversations, drafting replies, and sending only after explicit approval.
 
-With this you can search and read your personal Whatsapp messages (including images, videos, documents, and audio messages), search your contacts and send messages to either individuals or groups. You can also send media files including images, videos, documents, and audio messages.
+This project is a small personal stack built around a WhatsApp bridge, an MCP server, a local safety middleware, and a lightweight web/drafting layer. It is meant to keep the risky parts boring: contacts are allowlisted, local data stays local, and generated replies are drafts until you approve them.
 
-It connects to your **personal WhatsApp account** directly via the Whatsapp web multidevice API (using the [whatsmeow](https://github.com/tulir/whatsmeow) library). All your messages are stored locally in a SQLite database and only sent to an LLM (such as Claude) when the agent accesses them through tools (which you control).
+## What It Does
 
-Here's an example of what you can do when it's connected to Claude.
+- Connects to your WhatsApp account through the WhatsApp Web multi-device API.
+- Stores WhatsApp message history locally in SQLite.
+- Exposes WhatsApp tools through MCP for local agents.
+- Adds an allowlist gate for read/send access.
+- Watches allowed chats and creates draft replies.
+- Lets you review, edit, reject, or approve drafts before anything is sent.
 
-![WhatsApp MCP](./example-use.png)
+## Safety Model
 
-> To get updates on this and other projects I work on [enter your email here](https://docs.google.com/forms/d/1rTF9wMBTN0vPfzWuQa2BjfGKdKIpTbyeKxhPMcEzgyI/preview)
+This repo is designed for local use. Do not commit runtime data.
 
-> *Caution:* as with many MCP servers, the WhatsApp MCP is subject to [the lethal trifecta](https://simonwillison.net/2025/Jun/16/the-lethal-trifecta/). This means that project injection could lead to private data exfiltration.
+Ignored by default:
 
-## Installation
+- `llm_agent/.env`
+- `allowlist.json`
+- `send_aliases.json`
+- `drafts.json`
+- `whatsapp-bridge/store/*.db`
+- `.venv/`
+- `__pycache__/`
 
-### Prerequisites
+The important rule: the agent may draft, but it should not send silently. Sending goes through the middleware and requires the contact to be allowed for `send`.
+
+## Requirements
 
 - Go
-- Python 3.6+
-- Anthropic Claude Desktop app (or Cursor)
-- UV (Python package manager), install with `curl -LsSf https://astral.sh/uv/install.sh | sh`
-- FFmpeg (_optional_) - Only needed for audio messages. If you want to send audio files as playable WhatsApp voice messages, they must be in `.ogg` Opus format. With FFmpeg installed, the MCP server will automatically convert non-Opus audio files. Without FFmpeg, you can still send raw audio files using the `send_file` tool.
+- Python 3.11+
+- `uv`
+- A WhatsApp account
+- Optional: FFmpeg for audio conversion
 
-### Steps
+Install `uv` if needed:
 
-1. **Clone this repository**
+```bash
+curl -LsSf https://astral.sh/uv/install.sh | sh
+```
 
-   ```bash
-   git clone https://github.com/lharries/whatsapp-mcp.git
-   cd whatsapp-mcp
-   ```
+## Setup
 
-2. **Run the WhatsApp bridge**
+Clone the repo:
 
-   Navigate to the whatsapp-bridge directory and run the Go application:
+```bash
+git clone https://github.com/byjonny/finally_texting_back.git
+cd finally_texting_back
+```
 
-   ```bash
-   cd whatsapp-bridge
-   go run main.go
-   ```
+Create your local environment file:
 
-   The first time you run it, you will be prompted to scan a QR code. Scan the QR code with your WhatsApp mobile app to authenticate.
+```bash
+mkdir -p llm_agent
+cat > llm_agent/.env <<'EOF'
+OPENAI_API_KEY=your_key_here
+OPENAI_MODEL=gpt-5
+DRAFT_POLL_SECONDS=120
+DRAFT_MESSAGES_PER_CHAT=20
+DRAFT_STORE_PATH=../drafts.json
+EOF
+```
 
-   After approximately 20 days, you will might need to re-authenticate.
+Create a local `allowlist.json`:
 
-3. **Connect to the MCP server**
+```json
+{
+  "tools": {
+    "list_chats": true,
+    "list_messages": true,
+    "get_chat": true,
+    "get_message_context": true,
+    "get_last_interaction": true,
+    "get_direct_chat_by_contact": false,
+    "get_contact_chats": false,
+    "search_contacts": false,
+    "send_message": true,
+    "send_file": false,
+    "send_audio_message": false,
+    "download_media": false
+  },
+  "contacts": {
+    "49123456789@s.whatsapp.net": {
+      "read": true,
+      "send": true
+    }
+  }
+}
+```
 
-   Copy the below json with the appropriate {{PATH}} values:
+Replace the example JID with your contact's WhatsApp JID.
 
-   ```json
-   {
-     "mcpServers": {
-       "whatsapp": {
-         "command": "{{PATH_TO_UV}}", // Run `which uv` and place the output here
-         "args": [
-           "--directory",
-           "{{PATH_TO_SRC}}/whatsapp-mcp/whatsapp-mcp-server", // cd into the repo, run `pwd` and enter the output here + "/whatsapp-mcp-server"
-           "run",
-           "main.py"
-         ]
-       }
-     }
-   }
-   ```
+## Run
 
-   For **Claude**, save this as `claude_desktop_config.json` in your Claude Desktop configuration directory at:
-
-   ```
-   ~/Library/Application Support/Claude/claude_desktop_config.json
-   ```
-
-   For **Cursor**, save this as `mcp.json` in your Cursor configuration directory at:
-
-   ```
-   ~/.cursor/mcp.json
-   ```
-
-4. **Restart Claude Desktop / Cursor**
-
-   Open Claude Desktop and you should now see WhatsApp as an available integration.
-
-   Or restart Cursor.
-
-### Windows Compatibility
-
-If you're running this project on Windows, be aware that `go-sqlite3` requires **CGO to be enabled** in order to compile and work properly. By default, **CGO is disabled on Windows**, so you need to explicitly enable it and have a C compiler installed.
-
-#### Steps to get it working:
-
-1. **Install a C compiler**  
-   We recommend using [MSYS2](https://www.msys2.org/) to install a C compiler for Windows. After installing MSYS2, make sure to add the `ucrt64\bin` folder to your `PATH`.  
-   → A step-by-step guide is available [here](https://code.visualstudio.com/docs/cpp/config-mingw).
-
-2. **Enable CGO and run the app**
-
-   ```bash
-   cd whatsapp-bridge
-   go env -w CGO_ENABLED=1
-   go run main.go
-   ```
-
-Without this setup, you'll likely run into errors like:
-
-> `Binary was compiled with 'CGO_ENABLED=0', go-sqlite3 requires cgo to work.`
-
-## Architecture Overview
-
-This application consists of two main components:
-
-1. **Go WhatsApp Bridge** (`whatsapp-bridge/`): A Go application that connects to WhatsApp's web API, handles authentication via QR code, and stores message history in SQLite. It serves as the bridge between WhatsApp and the MCP server.
-
-2. **Python MCP Server** (`whatsapp-mcp-server/`): A Python server implementing the Model Context Protocol (MCP), which provides standardized tools for Claude to interact with WhatsApp data and send/receive messages.
-
-### Data Storage
-
-- All message history is stored in a SQLite database within the `whatsapp-bridge/store/` directory
-- The database maintains tables for chats and messages
-- Messages are indexed for efficient searching and retrieval
-
-## Usage
-
-Once connected, you can interact with your WhatsApp contacts through Claude, leveraging Claude's AI capabilities in your WhatsApp conversations.
-
-### Local Drafting API
-
-This fork also includes a local drafting layer inside the web agent server. It watches the readable chats in `allowlist.json`, decides whether you likely need to reply, stores draft replies in `drafts.json`, and notifies the web UI over the existing websocket when a new draft is created. It never sends automatically: a draft is only sent after you explicitly approve it through the API.
-
-Start it with the full local stack:
+Start the full local stack:
 
 ```bash
 ./start.sh
 ```
 
-Or run only the combined web and drafting server:
+On first launch, the WhatsApp bridge will ask you to scan a QR code with WhatsApp.
 
-```bash
-cd llm_agent
-uv run web.py
+The web UI and drafting API run at:
+
+```text
+http://127.0.0.1:3000
 ```
 
-The web UI and drafting API both listen on `http://127.0.0.1:3000`.
+## Draft API
 
 Useful endpoints:
 
 ```bash
-# health/config
 curl -s http://127.0.0.1:3000/health | python3 -m json.tool
-
-# trigger an immediate scan instead of waiting for the poll interval
 curl -s -X POST http://127.0.0.1:3000/scan | python3 -m json.tool
-
-# list pending drafts
 curl -s http://127.0.0.1:3000/drafts | python3 -m json.tool
+```
 
-# inspect one draft
-curl -s http://127.0.0.1:3000/drafts/DRAFT_ID | python3 -m json.tool
+Approve and send a draft:
 
-# update draft text
-curl -s -X PATCH http://127.0.0.1:3000/drafts/DRAFT_ID \
-  -H "Content-Type: application/json" \
-  -d '{"draft_text":"Updated reply text"}' | python3 -m json.tool
-
-# reject a draft
-curl -s -X POST http://127.0.0.1:3000/drafts/DRAFT_ID/reject \
-  -H "Content-Type: application/json" \
-  -d '{"reason":"Not needed"}' | python3 -m json.tool
-
-# approve and send a draft
+```bash
 curl -s -X POST http://127.0.0.1:3000/drafts/DRAFT_ID/approve | python3 -m json.tool
 ```
 
-Configuration lives in `llm_agent/.env`:
+Reject a draft:
 
 ```bash
-DRAFT_POLL_SECONDS=120
-DRAFT_MESSAGES_PER_CHAT=20
-DRAFT_STORE_PATH=../drafts.json
+curl -s -X POST http://127.0.0.1:3000/drafts/DRAFT_ID/reject \
+  -H "Content-Type: application/json" \
+  -d '{"reason":"Not needed"}' | python3 -m json.tool
 ```
 
-### MCP Tools
+## MCP Server
 
-Claude can access the following tools to interact with WhatsApp:
+The MCP server lives in `whatsapp-mcp-server/`.
 
-- **search_contacts**: Search for contacts by name or phone number
-- **list_messages**: Retrieve messages with optional filters and context
-- **list_chats**: List available chats with metadata
-- **get_chat**: Get information about a specific chat
-- **get_direct_chat_by_contact**: Find a direct chat with a specific contact
-- **get_contact_chats**: List all chats involving a specific contact
-- **get_last_interaction**: Get the most recent message with a contact
-- **get_message_context**: Retrieve context around a specific message
-- **send_message**: Send a WhatsApp message to a specified phone number or group JID
-- **send_file**: Send a file (image, video, raw audio, document) to a specified recipient
-- **send_audio_message**: Send an audio file as a WhatsApp voice message (requires the file to be an .ogg opus file or ffmpeg must be installed)
-- **download_media**: Download media from a WhatsApp message and get the local file path
+Example config shape:
 
-### Media Handling Features
+```json
+{
+  "mcpServers": {
+    "whatsapp": {
+      "command": "/path/to/uv",
+      "args": [
+        "--directory",
+        "/path/to/finally_texting_back/whatsapp-mcp-server",
+        "run",
+        "main.py"
+      ]
+    }
+  }
+}
+```
 
-The MCP server supports both sending and receiving various media types:
+## Project Layout
 
-#### Media Sending
+- `whatsapp-bridge/`: Go WhatsApp bridge and local SQLite storage.
+- `whatsapp-mcp-server/`: MCP tools for WhatsApp reads/sends/media.
+- `middleware.py`: local allowlist gate between MCP and bridge.
+- `llm_agent/`: local web UI, agent runner, and draft generator.
+- `start.sh`: starts bridge, middleware, and web/drafting server.
+- `db_view.py`: small local helper for inspecting message data.
 
-You can send various media types to your WhatsApp contacts:
+## Notes
 
-- **Images, Videos, Documents**: Use the `send_file` tool to share any supported media type.
-- **Voice Messages**: Use the `send_audio_message` tool to send audio files as playable WhatsApp voice messages.
-  - For optimal compatibility, audio files should be in `.ogg` Opus format.
-  - With FFmpeg installed, the system will automatically convert other audio formats (MP3, WAV, etc.) to the required format.
-  - Without FFmpeg, you can still send raw audio files using the `send_file` tool, but they won't appear as playable voice messages.
-
-#### Media Downloading
-
-By default, just the metadata of the media is stored in the local database. The message will indicate that media was sent. To access this media you need to use the download_media tool which takes the `message_id` and `chat_jid` (which are shown when printing messages containing the meda), this downloads the media and then returns the file path which can be then opened or passed to another tool.
-
-## Technical Details
-
-1. Claude sends requests to the Python MCP server
-2. The MCP server queries the Go bridge for WhatsApp data or directly to the SQLite database
-3. The Go accesses the WhatsApp API and keeps the SQLite database up to date
-4. Data flows back through the chain to Claude
-5. When sending messages, the request flows from Claude through the MCP server to the Go bridge and to WhatsApp
-
-## Troubleshooting
-
-- If you encounter permission issues when running uv, you may need to add it to your PATH or use the full path to the executable.
-- Make sure both the Go application and the Python server are running for the integration to work properly.
-
-### Authentication Issues
-
-- **QR Code Not Displaying**: If the QR code doesn't appear, try restarting the authentication script. If issues persist, check if your terminal supports displaying QR codes.
-- **WhatsApp Already Logged In**: If your session is already active, the Go bridge will automatically reconnect without showing a QR code.
-- **Device Limit Reached**: WhatsApp limits the number of linked devices. If you reach this limit, you'll need to remove an existing device from WhatsApp on your phone (Settings > Linked Devices).
-- **No Messages Loading**: After initial authentication, it can take several minutes for your message history to load, especially if you have many chats.
-- **WhatsApp Out of Sync**: If your WhatsApp messages get out of sync with the bridge, delete both database files (`whatsapp-bridge/store/messages.db` and `whatsapp-bridge/store/whatsapp.db`) and restart the bridge to re-authenticate.
-
-For additional Claude Desktop integration troubleshooting, see the [MCP documentation](https://modelcontextprotocol.io/quickstart/server#claude-for-desktop-integration-issues). The documentation includes helpful tips for checking logs and resolving common issues.
+This project handles private conversations. Keep it local, keep the allowlist tight, and rotate any key that accidentally gets printed, copied, or committed.
